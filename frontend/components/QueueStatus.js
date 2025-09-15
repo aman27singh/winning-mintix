@@ -40,6 +40,10 @@ const QueueStatus = ({
   const [bookingResult, setBookingResult] = useState(null);
   // Local ticking clock for live countdowns
   const [nowTs, setNowTs] = useState(Date.now());
+  // Track when the user joined to compute minute-based slot processing
+  const [joinAtTs, setJoinAtTs] = useState(null);
+  // Track when we entered Slot 1 to drive a 60s countdown before turn
+  const [slot1StartTs, setSlot1StartTs] = useState(null);
   useEffect(() => {
     const t = setInterval(() => setNowTs(Date.now()), 1000);
     return () => clearInterval(t);
@@ -72,7 +76,7 @@ const QueueStatus = ({
             turnStartAt = Date.now();
             turnExpiresAt = turnStartAt + (status.bookingWindowMs || 60000);
           }
-          setQueueStatus({
+          setQueueStatus((prev) => ({
             position: status.position || 1,
             totalInQueue:
               status.totalInQueue ||
@@ -83,10 +87,18 @@ const QueueStatus = ({
               typeof status.estimatedWaitSeconds === "number"
                 ? status.estimatedWaitSeconds
                 : (status.peopleAhead || 0) * 120,
-            turnExpiresAt: turnExpiresAt || null,
-            bookingWindowMs: status.bookingWindowMs || 60000,
-            turnStartAt: turnStartAt || null,
-          });
+            // Preserve existing seeded times if backend doesn't provide
+            turnExpiresAt: turnExpiresAt || prev.turnExpiresAt || null,
+            bookingWindowMs: status.bookingWindowMs || prev.bookingWindowMs || 60000,
+            turnStartAt: turnStartAt || prev.turnStartAt || null,
+            // passthrough backend slot/server info if present
+            slotSize: status.slotSize || prev.slotSize,
+            slotNumber: status.slotNumber || prev.slotNumber,
+            positionInSlot: status.positionInSlot || prev.positionInSlot,
+            canBookBySlot: typeof status.canBookBySlot === 'boolean' ? status.canBookBySlot : prev.canBookBySlot,
+            serverId: status.serverId ?? prev.serverId ?? null,
+            servers: Array.isArray(status.servers) ? status.servers : (prev.servers || []),
+          }));
         } catch (error) {
           console.error("❌ Error updating queue status:", error);
           // Set fallback values on error
@@ -132,7 +144,7 @@ const QueueStatus = ({
 
       // Fetch status after joining (single call)
       const status = await web3Service.getQueueStatus(account, train.id);
-      setQueueStatus({
+      setQueueStatus((prev) => ({
         position: status.position || 1,
         totalInQueue:
           status.totalInQueue ||
@@ -143,12 +155,19 @@ const QueueStatus = ({
           typeof status.estimatedWaitSeconds === "number"
             ? status.estimatedWaitSeconds
             : (status.peopleAhead || 0) * 120,
-        turnExpiresAt: status.turnExpiresAt || null,
-        bookingWindowMs: status.bookingWindowMs || 60000,
-        turnStartAt: status.turnStartAt || null,
-      });
+        turnExpiresAt: status.turnExpiresAt || prev.turnExpiresAt || null,
+        bookingWindowMs: status.bookingWindowMs || prev.bookingWindowMs || 60000,
+        turnStartAt: status.turnStartAt || prev.turnStartAt || null,
+        slotSize: status.slotSize || prev.slotSize,
+        slotNumber: status.slotNumber || prev.slotNumber,
+        positionInSlot: status.positionInSlot || prev.positionInSlot,
+        canBookBySlot: typeof status.canBookBySlot === 'boolean' ? status.canBookBySlot : prev.canBookBySlot,
+        serverId: status.serverId ?? prev.serverId ?? null,
+        servers: Array.isArray(status.servers) ? status.servers : (prev.servers || []),
+      }));
 
       setJoined(true);
+      setJoinAtTs(Date.now());
       toast.success(`Joined queue at position ${status.position || 1}!`);
     } catch (error) {
       console.error("Error joining queue:", error);
@@ -325,26 +344,48 @@ const QueueStatus = ({
     return Array.from({ length: Math.min(available, 10) }, (_, i) => i + 1);
   };
 
-  // Effective canBook: robust to any minor backend inconsistencies
-  const canBook = !!(
-    queueStatus.isUserTurn ||
-    (queueStatus.peopleAhead === 0 && queueStatus.position === 1)
-  );
+  // Compute dynamic slot decay: every minute the slot number decreases by 1 (processed)
+  const SLOT_SIZE = queueStatus.slotSize || 2000;
+  const position = Math.max(1, queueStatus.position || 1);
+  const initialSlotNumber = Math.floor((position - 1) / SLOT_SIZE) + 1;
+  const positionInSlot = ((position - 1) % SLOT_SIZE) + 1;
+  const minutesSinceJoin = joinAtTs ? Math.floor((nowTs - joinAtTs) / 60000) : 0;
+  const effectiveSlotNumber = Math.max(1, initialSlotNumber - minutesSinceJoin);
+
+  // Allow booking for anyone in Slot 1, or if backend marks user's turn
+  const canBook = !!(queueStatus.isUserTurn || effectiveSlotNumber === 1);
 
   // Determine seconds to display (estimated wait or remaining turn time)
   const getDisplaySeconds = () => {
     if (canBook) {
-      // Always show 60s at the start of turn
-      const left = Math.ceil(
-        ((queueStatus.turnExpiresAt || nowTs + queueStatus.bookingWindowMs) -
-          nowTs) /
-          1000
-      );
-      return isNaN(left) ? 60 : Math.max(0, left);
+      // If it's actually user's turn, use booking window countdown
+      if (queueStatus.isUserTurn) {
+        const left = Math.ceil(
+          ((queueStatus.turnExpiresAt || nowTs + (queueStatus.bookingWindowMs || 60000)) -
+            nowTs) /
+            1000
+        );
+        return isNaN(left) ? 60 : Math.max(0, left);
+      }
+      // In Slot 1 but not user's turn: show slot-1 local 60s countdown
+      const start = slot1StartTs || nowTs;
+      const remaining = 60 - Math.floor((nowTs - start) / 1000);
+      return Math.max(0, remaining);
     }
-    const est = queueStatus.estimatedWaitSeconds;
-    if (typeof est === "number") return Math.max(0, Math.floor(est));
-    return (queueStatus.peopleAhead || 0) * 120; // fallback: 2 minutes per person
+    // For slots >= 2, show countdown to next slot change (per-second ticking)
+    if (joinAtTs && effectiveSlotNumber > 1) {
+      const elapsedMs = Math.max(0, nowTs - joinAtTs);
+      const msIntoMinute = elapsedMs % 60000;
+      const msToNextMinute = 60000 - msIntoMinute;
+      return Math.ceil(msToNextMinute / 1000);
+    }
+    // Slot 1 but not yet user's turn: fixed 1 minute window with ticking countdown
+    if (effectiveSlotNumber === 1) {
+      const start = slot1StartTs || nowTs; // seed to now if not set yet
+      const remaining = 60 - Math.floor((nowTs - start) / 1000);
+      return Math.max(0, remaining);
+    }
+    return 0;
   };
 
   const getTurnProgress = () => {
@@ -358,12 +399,53 @@ const QueueStatus = ({
     return Math.max(0, Math.min(1, pct));
   };
 
+  // Remaining progress (1.0 at start, 0.0 at end)
+  const getTurnRemainingProgress = () => {
+    if (!canBook || !queueStatus.bookingWindowMs) return 0;
+    const remainingSec = getDisplaySeconds();
+    const remainingMs = Math.max(0, remainingSec * 1000);
+    const pct = remainingMs / queueStatus.bookingWindowMs;
+    return Math.max(0, Math.min(1, pct));
+  };
+
   const isTurnActive = () => {
     if (!canBook) return false;
     // If backend hasn't provided turnExpiresAt yet, allow booking (frontend will still validate on-chain)
     if (!queueStatus.turnExpiresAt) return true;
     return getDisplaySeconds() > 0;
   };
+
+  // Ensure a ticking local turn window when booking is allowed but backend didn't provide one
+  const [seededTurn, setSeededTurn] = useState(false);
+  useEffect(() => {
+    if (canBook) {
+      if (!queueStatus.turnStartAt && !queueStatus.turnExpiresAt && !seededTurn) {
+        const start = Date.now();
+        setQueueStatus((prev) => ({
+          ...prev,
+          turnStartAt: start,
+          turnExpiresAt: start + (prev.bookingWindowMs || 60000),
+        }));
+        setSeededTurn(true);
+      }
+    } else {
+      // reset flag when leaving booking state
+      if (seededTurn) setSeededTurn(false);
+    }
+    // deliberately exclude nowTs to avoid re-seeding each tick
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canBook, queueStatus.turnStartAt, queueStatus.turnExpiresAt, seededTurn]);
+
+  // When entering Slot 1 before turn, start a local 60s pre-turn countdown once
+  useEffect(() => {
+    if (joined && effectiveSlotNumber === 1 && !queueStatus.isUserTurn) {
+      if (!slot1StartTs) {
+        setSlot1StartTs(nowTs);
+      }
+    } else {
+      if (slot1StartTs) setSlot1StartTs(null);
+    }
+  }, [joined, effectiveSlotNumber, queueStatus.isUserTurn, nowTs, slot1StartTs]);
 
   if (!joined) {
     return (
@@ -444,33 +526,31 @@ const QueueStatus = ({
       <div className="card">
         <h2 className="text-2xl font-bold text-gray-800 mb-4 flex items-center">
           <FaUsers className="mr-3 text-blue-600" />
-          Queue Status
+          Queue Status {queueStatus.serverId ? `(Server ${queueStatus.serverId})` : ''}
         </h2>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          <div className="text-center">
-            <div className="text-3xl font-bold text-blue-600 mb-2">
-              #{queueStatus.position}
-            </div>
-            <p className="text-gray-600">Your Position</p>
-          </div>
+        {(() => {
+          const slotNumber = effectiveSlotNumber;
+          return (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <div className="text-center">
+                <div className="text-3xl font-bold text-purple-600 mb-2">Slot {slotNumber}</div>
+                <p className="text-gray-600">Each slot has {SLOT_SIZE} users</p>
+              </div>
 
-          <div className="text-center">
-            <div className="text-3xl font-bold text-orange-600 mb-2">
-              {queueStatus.peopleAhead}
-            </div>
-            <p className="text-gray-600">People Ahead</p>
-          </div>
+              <div className="text-center">
+                <div className="text-3xl font-bold text-indigo-600 mb-2">{positionInSlot} / {SLOT_SIZE}</div>
+                <p className="text-gray-600">Position in Slot</p>
+              </div>
 
-          <div className="text-center">
-            <div className="text-3xl font-bold text-green-600 mb-2">
-              {formatSeconds(getDisplaySeconds())}
+              <div className="text-center">
+                <div className="text-3xl font-bold text-green-600 mb-2">{formatSeconds(getDisplaySeconds())}</div>
+                <p className="text-gray-600">{canBook ? "Time Left" : "Estimated Wait"}</p>
+              </div>
             </div>
-            <p className="text-gray-600">
-              {canBook ? "Time Left" : "Estimated Wait"}
-            </p>
-          </div>
-        </div>
+          );
+        })()}
+        
 
         {canBook ? (
           <div className="mt-6 p-4 bg-green-100 border border-green-300 rounded-lg">
@@ -486,7 +566,7 @@ const QueueStatus = ({
               <div
                 className="h-2 bg-green-600 rounded"
                 style={{
-                  width: `${Math.round(getTurnProgress() * 100)}%`,
+                  width: `${Math.round(getTurnRemainingProgress() * 100)}%`,
                   transition: "width 0.5s linear",
                 }}
               />

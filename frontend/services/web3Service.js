@@ -218,6 +218,12 @@ class Web3Service {
         turnExpiresAt: data.turnExpiresAt || null,
         bookingWindowMs: data.bookingWindowMs || 60000,
         turnStartAt: data.turnStartAt || null,
+        slotSize: data.slotSize || 2000,
+        slotNumber: data.slotNumber || 1,
+        positionInSlot: data.positionInSlot || 1,
+        canBookBySlot: !!data.canBookBySlot,
+        serverId: data.serverId || null,
+        servers: Array.isArray(data.servers) ? data.servers : [],
       };
     } catch (error) {
       console.error("Error getting queue status (backend):", error);

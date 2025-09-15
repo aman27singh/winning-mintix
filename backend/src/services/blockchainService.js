@@ -10,6 +10,13 @@ class BlockchainService {
     // Simple in-memory object to hold the queues.
     this.queues = {};
     console.log("Initialized with a clean in-memory queue.");
+    // In-memory load balancer state: two servers with capacity 1000 each
+    this.servers = [
+      { id: 1, capacity: 1000, users: new Set() },
+      { id: 2, capacity: 1000, users: new Set() },
+    ];
+    // Map userAddress->serverId
+    this.userToServer = new Map();
   }
 
   async initialize() {
@@ -86,15 +93,154 @@ class BlockchainService {
     return this.queueState[trainId];
   }
 
-  // Seed bots at the front to simulate real load
-  seedBotsIfNeeded(trainId, min = 5, max = 10) {
-    const state = this.ensureQueueState(trainId);
-    if (state.queue.length === 0) {
-      const count = Math.floor(Math.random() * (max - min + 1)) + min;
-      const bots = Array.from({ length: count }, (_, i) => `bot-${Date.now()}-${i + 1}`);
-      state.queue = bots;
-      console.log(`NEW QUEUE for train ${trainId} with ${count} bots.`);
+  // Note: Auto seeding removed. Queues start empty and are managed via admin.
+
+  // --- Least-connections Load Balancer ---
+  pickLeastConnectionsServer() {
+    // Choose server with least active users, respecting capacity
+    let best = null;
+    for (const srv of this.servers) {
+      const load = srv.users.size;
+      if (load >= srv.capacity) continue;
+      if (!best || load < best.users.size) {
+        best = srv;
+      }
     }
+    return best; // null means all at capacity
+  }
+
+  assignServerForUser(userAddress) {
+    if (this.userToServer.has(userAddress)) {
+      const serverId = this.userToServer.get(userAddress);
+      const srv = this.servers.find(s => s.id === serverId);
+      if (srv) return srv;
+    }
+    const srv = this.pickLeastConnectionsServer();
+    if (!srv) return null;
+    srv.users.add(userAddress);
+    this.userToServer.set(userAddress, srv.id);
+    return srv;
+  }
+
+  getServerForUser(userAddress) {
+    const serverId = this.userToServer.get(userAddress) || null;
+    if (!serverId) return null;
+    return this.servers.find(s => s.id === serverId) || null;
+  }
+
+  getServerStats() {
+    return this.servers.map(s => ({ id: s.id, load: s.users.size, capacity: s.capacity }));
+  }
+
+  // Aggregate per-slot counts for a train
+  getSlotStats(trainId) {
+    const state = this.ensureQueueState(trainId);
+    const slotSize = 2000;
+    const counts = {};
+    state.queue.forEach((_, idx) => {
+      const position = idx + 1;
+      const slot = Math.floor((position - 1) / slotSize) + 1;
+      counts[slot] = (counts[slot] || 0) + 1;
+    });
+    const slots = Object.keys(counts)
+      .map((k) => ({ slot: parseInt(k, 10), users: counts[k] }))
+      .sort((a, b) => a.slot - b.slot);
+    const now = Date.now();
+    const nextSlotDropAt = Math.ceil(now / 60000) * 60000;
+    return { slotSize, totalInQueue: state.queue.length, slots, now, nextSlotDropAt };
+  }
+
+  // Attempt to even the loads by moving users from busiest to least busy
+  rebalanceServers() {
+    // Convert sets to arrays for iteration; only adjust metadata, not queues
+    const byLoad = [...this.servers].sort((a, b) => b.users.size - a.users.size);
+    if (byLoad.length < 2) return this.getServerStats();
+    const most = byLoad[0];
+    const least = byLoad[byLoad.length - 1];
+    while (most.users.size - least.users.size > 1 && least.users.size < least.capacity) {
+      // Move an arbitrary user from most to least
+      const userToMove = most.users.values().next().value;
+      if (!userToMove) break;
+      most.users.delete(userToMove);
+      least.users.add(userToMove);
+      this.userToServer.set(userToMove, least.id);
+    }
+    return this.getServerStats();
+  }
+
+  // Add N bot users into the queue for a train
+  addBots(trainId, count = 1, ahead = false) {
+    const state = this.ensureQueueState(trainId);
+    const created = [];
+    for (let i = 0; i < count; i++) {
+      const botId = `bot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      // Assign server for bot if capacity available, else proceed without server
+      const srv = this.assignServerForUser(botId);
+      if (ahead) {
+        // Insert just after the current front to avoid breaking current turn
+        if (state.queue.length === 0) {
+          state.queue.push(botId);
+        } else {
+          state.queue.splice(1, 0, botId);
+        }
+      } else {
+        state.queue.push(botId);
+      }
+      created.push({ id: botId, serverId: srv ? srv.id : null });
+    }
+    this.updateFrontIfNeeded(trainId);
+    return { count: created.length, bots: created };
+  }
+
+  // Remove up to N bots from the queue (from end or start)
+  removeBots(trainId, count = 1, fromFront = false) {
+    const state = this.ensureQueueState(trainId);
+    let removed = [];
+    for (let i = 0; i < count; i++) {
+      let idx = -1;
+      if (fromFront) {
+        // find first bot from front (including current front if bot)
+        idx = state.queue.findIndex(u => typeof u === 'string' && u.startsWith('bot-'));
+      } else {
+        // find last bot from end
+        for (let j = state.queue.length - 1; j >= 0; j--) {
+          const u = state.queue[j];
+          if (typeof u === 'string' && u.startsWith('bot-')) { idx = j; break; }
+        }
+      }
+      if (idx === -1) break;
+      const [botId] = state.queue.splice(idx, 1);
+      removed.push(botId);
+      // If front changed, reset timers
+      if (idx === 0) {
+        state.frontUser = null;
+        state.turnStartAt = 0;
+        state.frontAdvanceAt = 0;
+        this.updateFrontIfNeeded(trainId);
+      }
+      // remove server assignment if any
+      const srv = this.getServerForUser(botId);
+      if (srv) srv.users.delete(botId);
+      this.userToServer.delete(botId);
+    }
+    return { count: removed.length, bots: removed };
+  }
+
+  // Clear the entire queue for a train and release all server assignments for its users
+  clearQueue(trainId) {
+    const state = this.ensureQueueState(trainId);
+    const removedUsers = [...state.queue];
+    state.queue = [];
+    state.frontUser = null;
+    state.turnStartAt = 0;
+    state.frontAdvanceAt = 0;
+    // Remove server assignments for those users
+    for (const u of removedUsers) {
+      const srv = this.getServerForUser(u);
+      if (srv) srv.users.delete(u);
+      this.userToServer.delete(u);
+    }
+    return { count: removedUsers.length };
   }
 
   // When the front user changes, reset timers
@@ -171,8 +317,8 @@ class BlockchainService {
   async joinQueue(userAddress, trainId) {
     const state = this.ensureQueueState(trainId);
 
-    // Seed bots if queue empty
-    this.seedBotsIfNeeded(trainId);
+    // Assign server using least-connections policy (optional if full)
+    const srv = this.assignServerForUser(userAddress);
 
     // Add the real user to the queue if not already present
     if (!state.queue.includes(userAddress)) {
@@ -185,7 +331,30 @@ class BlockchainService {
     // Ensure timers are set
     this.updateFrontIfNeeded(trainId);
 
-    return { transactionHash: 'simulated-join-tx' };
+    return { transactionHash: 'simulated-join-tx', serverId: srv ? srv.id : null };
+  }
+
+  async leaveQueue(userAddress, trainId) {
+    const state = this.ensureQueueState(trainId);
+    // Remove from queue if present
+    const idx = state.queue.indexOf(userAddress);
+    if (idx >= 0) {
+      state.queue.splice(idx, 1);
+      // If front user left, reset timers and start next
+      if (idx === 0) {
+        state.frontUser = null;
+        state.turnStartAt = 0;
+        state.frontAdvanceAt = 0;
+        this.updateFrontIfNeeded(trainId);
+      }
+    }
+    // Remove server assignment
+    const srv = this.getServerForUser(userAddress);
+    if (srv) {
+      srv.users.delete(userAddress);
+    }
+    this.userToServer.delete(userAddress);
+    return { success: true, removedFromQueue: idx >= 0 };
   }
 
   // Main status endpoint logic
@@ -205,6 +374,10 @@ class BlockchainService {
     const peopleAhead = index >= 0 ? index : queue.length; // if not found, report total ahead
     const isUserTurn = index === 0;
     const estimatedWaitSeconds = this.computeEstimatedWaitSeconds(trainId, index);
+    // Slot metadata (authoritative from backend)
+    const slotSize = 2000;
+    const slotNumber = position > 0 ? Math.floor((position - 1) / slotSize) + 1 : 0;
+    const positionInSlot = position > 0 ? ((position - 1) % slotSize) + 1 : 0;
 
     return {
       peopleAhead,
@@ -215,6 +388,13 @@ class BlockchainService {
       estimatedWaitSeconds,
       bookingWindowMs: state.bookingWindowMs,
       turnStartAt: state.turnStartAt || null,
+      slotSize,
+      slotNumber,
+      positionInSlot,
+      canBookBySlot: slotNumber === 1,
+      // Load balancer metadata
+      serverId: (this.userToServer.get(userAddress) || null),
+      servers: this.servers.map(s => ({ id: s.id, load: s.users.size, capacity: s.capacity }))
     };
   }
 

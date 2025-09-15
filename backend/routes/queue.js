@@ -24,11 +24,33 @@ router.post('/join', async (req, res) => {
     res.status(200).json({
       success: true,
       transactionHash: result.transactionHash,
-      message: 'Successfully joined queue'
+      message: 'Successfully joined queue',
+      serverId: result.serverId
     });
   } catch (error) {
     console.error('Error in join queue:', error);
     res.status(500).json({ error: error.message || 'Failed to join queue' });
+  }
+});
+
+// Leave queue for a train
+router.post('/leave', async (req, res) => {
+  try {
+    const { userAddress, trainId } = req.body;
+
+    if (!userAddress || !trainId) {
+      return res.status(400).json({ error: 'userAddress and trainId are required' });
+    }
+
+    if (!blockchainService.isValidAddress(userAddress)) {
+      return res.status(400).json({ error: 'Invalid user address' });
+    }
+
+    const result = await blockchainService.leaveQueue(userAddress, trainId);
+    res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    console.error('Error in leave queue:', error);
+    res.status(500).json({ error: error.message || 'Failed to leave queue' });
   }
 });
 
@@ -71,6 +93,86 @@ router.get('/status/:userAddress/:trainId', async (req, res) => {
   } catch (error) {
     console.error('Error getting queue status:', error);
     res.status(500).json({ error: error.message || 'Failed to get queue status' });
+  }
+});
+
+// Monitoring: server load stats
+router.get('/servers', async (_req, res) => {
+  try {
+    return res.status(200).json({ servers: blockchainService.getServerStats() });
+  } catch (error) {
+    console.error('Error getting server stats:', error);
+    res.status(500).json({ error: error.message || 'Failed to get server stats' });
+  }
+});
+
+// Trigger a rebalance across servers (best effort)
+router.post('/rebalance', async (_req, res) => {
+  try {
+    const stats = blockchainService.rebalanceServers();
+    return res.status(200).json({ servers: stats });
+  } catch (error) {
+    console.error('Error rebalancing servers:', error);
+    res.status(500).json({ error: error.message || 'Failed to rebalance servers' });
+  }
+});
+
+// Slot histogram for a train
+router.get('/slots/:trainId', async (req, res) => {
+  try {
+    const { trainId } = req.params;
+    const stats = blockchainService.getSlotStats(trainId);
+    return res.status(200).json(stats);
+  } catch (error) {
+    console.error('Error getting slot stats:', error);
+    res.status(500).json({ error: error.message || 'Failed to get slot stats' });
+  }
+});
+
+// Add bot users to a train queue
+router.post('/add-bots', async (req, res) => {
+  try {
+    const { trainId, count, ahead } = req.body;
+    if (!trainId) {
+      return res.status(400).json({ error: 'trainId is required' });
+    }
+    const n = Math.max(1, Math.min(parseInt(count || 1, 10), 1000));
+    const result = blockchainService.addBots(trainId, n, !!ahead);
+    res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    console.error('Error adding bots:', error);
+    res.status(500).json({ error: error.message || 'Failed to add bots' });
+  }
+});
+
+// Remove bot users from a train queue
+router.post('/remove-bots', async (req, res) => {
+  try {
+    const { trainId, count, fromFront } = req.body;
+    if (!trainId) {
+      return res.status(400).json({ error: 'trainId is required' });
+    }
+    const n = Math.max(1, Math.min(parseInt(count || 1, 10), 1000));
+    const result = blockchainService.removeBots(trainId, n, !!fromFront);
+    res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    console.error('Error removing bots:', error);
+    res.status(500).json({ error: error.message || 'Failed to remove bots' });
+  }
+});
+
+// Clear the entire queue for a train
+router.post('/clear', async (req, res) => {
+  try {
+    const { trainId } = req.body;
+    if (!trainId) {
+      return res.status(400).json({ error: 'trainId is required' });
+    }
+    const result = blockchainService.clearQueue(trainId);
+    res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    console.error('Error clearing queue:', error);
+    res.status(500).json({ error: error.message || 'Failed to clear queue' });
   }
 });
 
